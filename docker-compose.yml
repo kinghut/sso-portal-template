@@ -1,0 +1,101 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-portal}
+      POSTGRES_USER: ${POSTGRES_USER:-portal}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-portal}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-portal} -d $${POSTGRES_DB:-portal}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USERNAME:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_HOSTNAME: ${KEYCLOAK_HOSTNAME:-localhost}
+      KC_HOSTNAME_STRICT: "false"
+    ports:
+      - "${KEYCLOAK_PORT:-8080}:8080"
+    volumes:
+      - ./infra/keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+
+  api:
+    build: ./apps/api
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://portal:portal@postgres:5432/portal}
+      KEYCLOAK_ISSUER: ${KEYCLOAK_ISSUER:-http://localhost:8080/realms/cyber-lab}
+      KEYCLOAK_INTERNAL_ISSUER: ${KEYCLOAK_INTERNAL_ISSUER:-http://keycloak:8080/realms/cyber-lab}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_API_CLIENT_ID:-portal-api}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-cyber-lab}
+      KEYCLOAK_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USERNAME:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      AUDIT_LOG_PATH: ${AUDIT_LOG_PATH:-/logs/audit.log}
+    ports:
+      - "${API_PORT:-8001}:8000"
+    volumes:
+      - ./logs:/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      keycloak:
+        condition: service_started
+
+  frontend:
+    build: ./apps/frontend
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8001}
+      NEXT_PUBLIC_KEYCLOAK_ISSUER: ${NEXT_PUBLIC_KEYCLOAK_ISSUER:-http://localhost:8080/realms/cyber-lab}
+      NEXT_PUBLIC_KEYCLOAK_CLIENT_ID: ${NEXT_PUBLIC_KEYCLOAK_CLIENT_ID:-portal-frontend}
+      NEXT_PUBLIC_REDIRECT_URI: ${NEXT_PUBLIC_REDIRECT_URI:-http://localhost:3000}
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      - api
+      - keycloak
+
+  legacy-app:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./legacy-app:/app
+    environment:
+      PORTAL_URL: ${PORTAL_URL:-http://localhost:3000}
+    command: sh -c "npm install && npm start"
+    ports:
+      - "${LEGACY_APP_PORT:-8085}:8080"
+
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.7.1
+    network_mode: host
+    command:
+      - --http-address=0.0.0.0:${OAUTH2_PROXY_PORT:-4180}
+      - --provider=oidc
+      - --oidc-issuer-url=${OAUTH2_PROXY_ISSUER_URL:-http://localhost:8080/realms/cyber-lab}
+      - --client-id=${OAUTH2_PROXY_CLIENT_ID:-oauth2-proxy}
+      - --client-secret=${OAUTH2_PROXY_CLIENT_SECRET:-proxy-secret}
+      - --redirect-url=${OAUTH2_PROXY_REDIRECT_URL:-http://localhost:4180/oauth2/callback}
+      - --cookie-secret=${OAUTH2_PROXY_COOKIE_SECRET:-0123456789abcdef0123456789abcdef}
+      - --upstream=${OAUTH2_PROXY_UPSTREAM:-http://localhost:8085/}
+      - --cookie-secure=false
+      - --email-domain=*
+      - --scope=openid profile email
+      - --set-xauthrequest=true
+      - --pass-access-token=true
+      - --pass-user-headers=true
+      - --skip-provider-button=true
+      - --insecure-oidc-allow-unverified-email=true
+    depends_on:
+      - keycloak
+      - legacy-app
+
+volumes:
+  postgres-data:
